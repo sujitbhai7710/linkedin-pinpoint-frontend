@@ -229,6 +229,114 @@ async function main() {
   }
 
   // ─── 1. FETCH ALL PUZZLES FROM /last/ ENDPOINT (includes answer now) ─
+/**
+ * Compute the expected "Pinpoint date" for RIGHT NOW.
+ *
+ * Mirrors both the sanity-check in build.yml and the Worker's own date math
+ * (worker uses UTC-now minus 8h, which equals plain UTC date for any moment
+ * after 08:00 UTC — all scheduled/dispatched builds happen after 08:00 UTC,
+ * so plain UTC date here is consistent for those builds; push builds never
+ * assert freshness because EXPECT_TODAY is not set for them).
+ */
+function pinPointExpectedDate() {
+  return new Date().toISOString().split('T')[0];
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * SELF-HEAL: guarantee the Worker has TODAY'S puzzle before building.
+ *
+ * Why: the Worker scrapes LinkedIn via 5 crons (8:00–9:00 UTC) and then
+ * dispatches this workflow. If EVERY worker cron fails (Browser Rendering
+ * rate-limit 429, cold-start, LinkedIn side hiccup — happened e.g. Aug 2
+ * and Aug 26, 2026), the DB keeps YESTERDAY'S puzzle. Previously the build
+ * then failed the sanity-check and NOTHING was published until a human
+ * noticed. Now the build heals the pipeline itself:
+ *
+ *   1. Check GET /full/{key}: fresh? → done.
+ *   2. Force a synchronous scrape: GET /scrape/{key}
+ *      (secret-in-path is accepted by the worker for /scrape).
+ *   3. Poll /full/{key} until the stored puzzle date == expected date.
+ *   4. Repeat up to MAX_HEAL_ROUNDS times; exit(1) with diagnostics if
+ *      it still can't be fixed (later schedule/net may succeed).
+ */
+async function selfHealTodaysPuzzle() {
+  const expectedDate = pinPointExpectedDate();
+
+  const fetchLatestFull = async () => {
+    try {
+      return { ok: true, data: await fetchApi(`/full/${API_SECRET}`) };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  };
+
+  const describeLatest = (d) =>
+    d ? `#${d.number} (${d.date}, "${d.answer}")` : '<not found>';
+
+  let latest = await fetchLatestFull();
+  if (latest.ok && latest.data.date === expectedDate) {
+    console.log(`  ✓ Worker already has today's puzzle: ${describeLatest(latest.data)} — no healing needed`);
+    return latest.data;
+  }
+
+  console.error('');
+  console.error('  ⚠ STALE DATA DETECTED — worker does not have today\'s puzzle.');
+  console.error(`    Expected date: ${expectedDate}`);
+  console.error(`    Worker latest: ${latest.ok ? describeLatest(latest.data) : 'fetch error: ' + latest.error}`);
+  console.error('    (Worker scrape crons likely all failed today.)');
+  console.error('    🛠  Attempting self-heal: forcing worker rescrape...\n');
+
+  const MAX_HEAL_ROUNDS = 3;
+
+  for (let round = 1; round <= MAX_HEAL_ROUNDS; round++) {
+    console.log(`  🔁 Heal round ${round}/${MAX_HEAL_ROUNDS}: calling forced scrape /scrape/{key} ...`);
+    try {
+      const url = `${API_BASE}/scrape/${API_SECRET}`;
+      const res = await fetch(url);
+      const bodyText = await res.text();
+      console.log(`     /scrape responded HTTP ${res.status}`);
+      if (!res.ok) {
+        console.error(`     Scrape error (round ${round}): ${bodyText.substring(0, 300)}`);
+      }
+    } catch (e) {
+      console.error(`     Scrape request failed (round ${round}): ${e.message}`);
+    }
+
+    // Poll for up to 75s: scraping launches a browser session and takes a while.
+    for (let poll = 0; poll < 5; poll++) {
+      await sleep(15000);
+      latest = await fetchLatestFull();
+      if (latest.ok) {
+        console.log(`     Poll ${poll + 1}/5: worker latest = ${describeLatest(latest.data)}`);
+        if (latest.data.date === expectedDate) {
+          console.log(`  ✅ SELF-HEAL SUCCESS: worker now has today's puzzle ${describeLatest(latest.data)}`);
+          return latest.data;
+        }
+      } else {
+        console.error(`     Poll ${poll + 1}/5: fetch error: ${latest.error}`);
+      }
+    }
+  }
+
+  // Diagnostics dump to make future debugging fast.
+  console.error('');
+  console.error('  ❌ SELF-HEAL FAILED after all rounds.');
+  try {
+    const histUrl = `${API_BASE}/trigger-history/15/${API_SECRET}`;
+    const histRes = await fetch(histUrl);
+    const histJson = await histRes.json();
+    console.error(`  Audit trail (last entries): ${JSON.stringify(histJson.count ? histJson.data : histJson).substring(0, 1500)}`);
+  } catch (_) { /* diagnostics are best-effort */ }
+
+  console.error('');
+  console.error(`  FATAL: worker still lacks a puzzle dated ${expectedDate}.`);
+  console.error('  NOT deploying stale content as "today" — failing the build instead.');
+  console.error('  A later scheduled run (or the 9:30 UTC safety-net) will retry automatically.');
+  process.exit(1);
+}
+
   console.log('📅 Fetching all puzzles from /last/ endpoint...');
   let allPuzzles = [];
   try {
@@ -273,6 +381,16 @@ async function main() {
 
   // ─── 4. TODAY'S PUZZLE (full data + generate article) ─────────────
   console.log('\n📅 Fetching today\'s puzzle (full data)...');
+
+  // SELF-HEAL gate: assert Worker has TODAY'S puzzle before continuing.
+  // Only for scheduled/dispatch builds (EXPECT_TODAY=true from workflow);
+  // plain code pushes deploy whatever is in the DB without healing/failing.
+  if (process.env.EXPECT_TODAY === 'true') {
+    await selfHealTodaysPuzzle();
+  } else {
+    console.log('  Push-triggered build — today-data freshness/self-heal not asserted.');
+  }
+
   let todayFull = null;
   try {
     todayFull = await fetchApi(`/full/${API_SECRET}`);

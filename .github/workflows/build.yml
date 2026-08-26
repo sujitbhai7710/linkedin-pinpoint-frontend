@@ -20,15 +20,26 @@ on:
       - 'frontend-astro/**'
       - '.github/workflows/build.yml'
 
-  # SAFETY NET: daily scheduled cron at 09:30 UTC (3:00 PM IST).
-  # Primary trigger is the Cloudflare Worker's workflow_dispatch fired right
-  # after the 8:00 UTC scrape, with retries at 8:30 and 9:00 UTC. This GitHub
-  # schedule is the FINAL fallback in case all worker triggers fail (e.g.
-  # revoked GITHUB_TOKEN, worker down). It runs 30 min after the worker's last
-  # retry so they don't conflict; if the worker already deployed, this just
-  # produces a redundant same-content deploy (harmless).
+  # SAFETY NETS (backup triggers; primary = Worker workflow_dispatch fired
+  # right after its 8:00 UTC scrape, with worker retries at 8:05/8:10/8:20/
+  # 9:00 UTC):
+  #   - '5 8 * * *'  -> 1:35 PM IST early independent backstop: publishes
+  #     near the usual slot even if every worker cron dies (Aug 2 & Aug 26,
+  #     2026 incidents). Combined with the build-time self-heal (forced
+  #     rescrape via /scrape/{key} in fetch-data.js) recovery needs no human.
+  #     NOTE: GitHub scheduled events can drift by ~5-30 min.
+  #   - '30 9 * * *' -> 3:00 PM IST FINAL fallback (last-chance recovery run;
+  #     redundant same-content deploys are harmless when things already ran).
   schedule:
+    - cron: '5 8 * * *'
     - cron: '30 9 * * *'
+
+# Only one build at a time: worker dispatches, schedules and pushes all
+# funnel into this queue. Prevents duplicate NVIDIA article generations and
+# racing Cloudflare Pages deployments.
+concurrency:
+  group: pinpoint-build-and-deploy
+  cancel-in-progress: true
 
 jobs:
   build-and-deploy:
@@ -61,6 +72,10 @@ jobs:
           API_BASE: ${{ secrets.WORKER_API_URL }}
           API_SECRET_KEY: ${{ secrets.SECRET_KEY }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          # 'true' for schedule/workflow_dispatch builds: the script then
+          # asserts the Worker holds TODAY's puzzle and self-heals (forced
+          # rescrape via /scrape) if it doesn't. Push builds skip this.
+          EXPECT_TODAY: ${{ github.event_name != 'push' }}
 
       - name: Build static site (Astro SSG)
         run: npx astro build
