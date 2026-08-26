@@ -158,3 +158,25 @@ jobs:
             https://pinpointanswertoday.online/
             https://pinpointanswertoday.online/today/
           PUZZLE_DATE: ${{ inputs.puzzle_date }}
+
+      # Optional failure pager: mirrors the Worker's sendAlert(). Set an
+      # ALERT_WEBHOOK_URL repo secret (Discord/Slack/generic webhook JSON)
+      # to get pinged whenever ANY step above fails. Without the secret this
+      # no-ops loudly in the log.
+      - name: Notify on build failure (optional webhook)
+        if: ${{ failure() }}
+        continue-on-error: true
+        run: |
+          if [ -z "$ALERT_WEBHOOK_URL" ]; then
+            echo "ALERT_WEBHOOK_URL not set — skipping failure notification."
+            echo "(Tip: add it under Settings → Secrets → Actions to get pinged on failures.)"
+            exit 0
+          fi
+          TITLE="Pinpoint build FAILED — run #$GITHUB_RUN_NUMBER ($GITHUB_EVENT_NAME @ ${GITHUB_SHA:0:7})"
+          LINK="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          BODY="{\"content\":\"$TITLE\n$LINK\",\"text\":\"$TITLE — $LINK\"}"
+          STATUS=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            -H "Content-Type: application/json" -d "$BODY" "$ALERT_WEBHOOK_URL") || true
+          echo "Webhook POST status: ${STATUS:-unknown}"
+        env:
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}

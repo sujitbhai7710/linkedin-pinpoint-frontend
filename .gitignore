@@ -15,3 +15,7 @@ frontend-astro/public/data/*.json
 frontend-astro/dist/
 frontend-astro/.astro/
 *.log
+
+# Wrangler local state (sessions, caches, tmp sqlite copies)
+.wrangler/
+

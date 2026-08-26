@@ -255,8 +255,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * noticed. Now the build heals the pipeline itself:
  *
  *   1. Check GET /full/{key}: fresh? → done.
- *   2. Force a synchronous scrape: GET /scrape/{key}
- *      (secret-in-path is accepted by the worker for /scrape).
+ *   2. Force a synchronous scrape: GET /scrape/{secretkey}
+ *      (node fetch sends no Origin header from CI, so secret-in-path auth is
+ *      REQUIRED here — the worker accepts it for /scrape since /scrape is not
+ *      in the worker's skipStrip list).
  *   3. Poll /full/{key} until the stored puzzle date == expected date.
  *   4. Repeat up to MAX_HEAL_ROUNDS times; exit(1) with diagnostics if
  *      it still can't be fixed (later schedule/net may succeed).
@@ -286,7 +288,30 @@ async function selfHealTodaysPuzzle() {
   console.error(`    Expected date: ${expectedDate}`);
   console.error(`    Worker latest: ${latest.ok ? describeLatest(latest.data) : 'fetch error: ' + latest.error}`);
   console.error('    (Worker scrape crons likely all failed today.)');
-  console.error('    🛠  Attempting self-heal: forcing worker rescrape...\n');
+
+  // ── GRACE PHASE (race protection) ────────────────────────────────
+  // This build may be the 8:05-UTC backstop while the Worker's own 8:00-UTC
+  // scrape is STILL IN FLIGHT. Forcing a second concurrent scrape collides
+  // with it and trips the Browser Rendering rate limit (HTTP 429 — the Aug 2
+  // incident). So first: wait silently and re-check, giving any in-flight
+  // scrape time to land. Side-effect free.
+  const GRACE_POLLS = 5; // 5 × 20s ≈ 100s of patience before touching anything
+  console.log(`  ⏳ Grace phase: polling /full up to ${(GRACE_POLLS * 20)}s for a possibly in-flight worker scrape (avoids double-scraping)...`);
+  for (let g = 1; g <= GRACE_POLLS; g++) {
+    await sleep(20000);
+    latest = await fetchLatestFull();
+    if (latest.ok) {
+      console.log(`     grace ${g}/${GRACE_POLLS}: ${describeLatest(latest.data)}`);
+      if (latest.data.date === expectedDate) {
+        console.log(`  ✅ WORKER RECOVERED ITSELF — puzzle landed during grace phase: ${describeLatest(latest.data)}`);
+        return latest.data;
+      }
+    } else {
+      console.error(`     grace ${g}/${GRACE_POLLS}: fetch error: ${latest.error}`);
+    }
+  }
+
+  console.error('    🛠  Still stale after grace phase — attempting forced rescrape...\n');
 
   const MAX_HEAL_ROUNDS = 3;
 
